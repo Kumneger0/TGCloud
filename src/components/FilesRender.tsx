@@ -124,9 +124,14 @@ function Files({
 
 		const initClient = async () => {
 			if (!user) return;
+			if (user.authType === 'user' && !user.telegramSession) {
+				setIsPending(false);
+				router.push('/connect-telegram');
+				return;
+			}
 			setIsPending(true);
 			const getTgClientArgs: Parameters<typeof getTgClient>[0] =
-				user.authType === 'user' && user.telegramSession
+				user.authType === 'user'
 					? {
 							authType: 'user',
 							stringSession: user.telegramSession ?? ''
@@ -456,6 +461,7 @@ function Files({
 					if (cacheKeys) {
 						try {
 							await removeCachedFile(cacheKeys.fileSmCacheKey);
+							await removeCachedFile(cacheKeys.fileMdCacheKey);
 							await removeCachedFile(cacheKeys.fileLgCacheKey);
 						} catch (err) {
 							console.error(err);
@@ -569,13 +575,39 @@ function DeleteAllFiles({
 
 export default Files;
 
+const AUTO_HIGH_RES_MAX_BYTES = 5 * 1024 * 1024;
+
 const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; user: User }) {
 	const client = useGlobalStore((s) => s.client);
 	const { openModal, closeModal } = useGlobalModal();
 	const { handleError } = useErrorHandler();
+	const cardRef = useRef<HTMLDivElement>(null);
+	const [isInView, setIsInView] = useState(false);
+	const [shouldLoadHighRes, setShouldLoadHighRes] = useState(false);
+
+	useEffect(() => {
+		const el = cardRef.current;
+		if (!el || typeof IntersectionObserver === 'undefined') {
+			setIsInView(true);
+			return;
+		}
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					setIsInView(true);
+					observer.disconnect();
+				}
+			},
+			{ rootMargin: '100px' }
+		);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, []);
+
 	const { data, isLoading: imageIsLoading, error } = useQuery<{ notFound?: boolean; url?: string }>({
 		queryKey: ['file', file.id],
 		enabled: !!client && !!user && file.category === 'image',
+		staleTime: Infinity,
 		queryFn: async () => {
 			if (!client || !user) return { notFound: false, url: undefined };
 			if (file.category === 'image') {
@@ -594,6 +626,57 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 				});
 			}
 			return { notFound: false, url: undefined };
+		}
+	});
+
+	useEffect(() => {
+		if (file.category !== 'image' || !isInView || imageIsLoading || !data?.url || data?.notFound) {
+			return;
+		}
+		let cancelled = false;
+		let idleId: number | undefined;
+		const runIdle = window.requestIdleCallback ?? ((cb: () => void) => window.setTimeout(cb, 0));
+		const cancelIdle = window.cancelIdleCallback ?? ((id: number) => clearTimeout(id));
+
+		const timerId = window.setTimeout(() => {
+			idleId = runIdle(() => {
+				if (!cancelled) {
+					setShouldLoadHighRes(true);
+				}
+			});
+		}, 300);
+
+		return () => {
+			cancelled = true;
+			clearTimeout(timerId);
+			if (idleId !== undefined) {
+				cancelIdle(idleId);
+			}
+		};
+	}, [file.category, isInView, imageIsLoading, data?.url, data?.notFound]);
+
+	const isLargeFile = Number(file.size) > AUTO_HIGH_RES_MAX_BYTES;
+	const cardHighResSize: MediaSize = isLargeFile ? 'medium' : 'large';
+
+	const { data: highResData } = useQuery<{ url?: string }>({
+		queryKey: isLargeFile ? ['file-medium', file.id] : ['file-large', file.id],
+		enabled: !!client && !!user && file.category === 'image' && shouldLoadHighRes,
+		staleTime: Infinity,
+		queryFn: async () => {
+			if (!client || !user) return { url: undefined };
+			return await withTelegramConnection(client, async (tgClient) => {
+				const result = await downloadMedia(
+					{
+						user,
+						messageId: file?.fileTelegramId,
+						size: cardHighResSize,
+						category: 'image',
+						mimeType: file.mimeType
+					},
+					tgClient
+				);
+				return { url: result?.url };
+			});
 		}
 	});
 
@@ -631,7 +714,7 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 		}
 	});
 
-	const url = file.category === 'video' ? videoData?.thumbnail : data?.url;
+	const url = file.category === 'video' ? videoData?.thumbnail : (highResData?.url ?? data?.url);
 	const notFound = data?.notFound || videoData?.notFound;
 
 	if (!user) return null;
@@ -682,12 +765,16 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 				const cacheKeySmall = `${user?.channelId}-${file.fileTelegramId}-${
 					'small' satisfies MediaSize
 				}-${file.category}`;
+				const cacheKeyMedium = `${user?.channelId}-${file.fileTelegramId}-${
+					'medium' satisfies MediaSize
+				}-${file.category}`;
 				const cacheKeyLarge = `${user?.channelId}-${file.fileTelegramId}-${
 					'large' satisfies MediaSize
 				}-${file.category}`;
 
 				try {
 					await fileCacheDb.fileCache.where('cacheKey').equals(cacheKeySmall).delete();
+					await fileCacheDb.fileCache.where('cacheKey').equals(cacheKeyMedium).delete();
 					await fileCacheDb.fileCache.where('cacheKey').equals(cacheKeyLarge).delete();
 				} catch (err) {
 					console.error(err);
@@ -713,6 +800,7 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 	return (
 		<FileContextMenu fileContextMenuActions={fileContextMenuActions}>
 			<Card
+				ref={cardRef}
 				id={url}
 				className={`group relative overflow-hidden rounded-lg border border-border bg-background transition-all hover:bg-accent flex flex-col w-full min-w-0`}
 			>
@@ -897,6 +985,9 @@ const VideoMediaView = React.memo(
 								setError(message);
 							}
 						);
+					}).catch((err) => {
+						if (err instanceof DOMException && err.name === 'AbortError') return;
+						console.error('[VideoMediaView] stream error:', err);
 					});
 					return { url };
 				} catch (err) {
@@ -1023,6 +1114,7 @@ function ImagePreviewModal({
 	const { data: largeData } = useQuery<{ url?: string }>({
 		queryKey: ['file-large', fileData.id],
 		enabled: !!client && !!user,
+		staleTime: Infinity,
 		queryFn: async () => {
 			if (!client || !user) return { url: undefined };
 			return await withTelegramConnection(client, async (tgClient) => {
@@ -1117,7 +1209,7 @@ function AudioMediaView({
 				fileTelegramId: fileData.fileTelegramId
 			});
 		} else {
-			audioRef?.current?.play();
+			audioRef?.current?.play().catch(() => {});
 			updateAudioPlayer({ isMinimized: false });
 		}
 	}, [isCurrentFile, audioPlayer?.fileTelegramId]);
@@ -1194,7 +1286,9 @@ function AudioMediaView({
 							</svg>
 							<p className="text-lg font-semibold text-white">Playback failed</p>
 							<p className="text-sm text-white/70 max-w-xs leading-relaxed">
-								Failed to play audio. The file might be corrupted or in an unsupported format.
+								{error instanceof Error && error.message
+									? error.message
+									: 'Failed to play audio. The file might be corrupted or in an unsupported format.'}
 							</p>
 						</div>
 					)}

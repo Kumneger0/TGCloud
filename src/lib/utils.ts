@@ -9,11 +9,11 @@ import { twMerge } from 'tailwind-merge';
 import { Api, TelegramClient } from 'telegram';
 import { EntityLike } from 'telegram/define';
 import { TELEGRAM_AUTH_INVALID_ERRORS } from './consts';
-import { getCode, getPassword, getPhoneNumber } from './telegramAuthHelpers';
+import { AuthCancelledError, getCode, getPassword, getPhoneNumber } from './telegramAuthHelpers';
 import { ChannelDetails, User } from './types';
 import { toast } from 'sonner';
 
-export type MediaSize = 'large' | 'small';
+export type MediaSize = 'large' | 'medium' | 'small';
 export type MediaCategory = 'video' | 'image' | 'document' | 'audio';
 
 export function getMediaCategory(mimeType: string): MediaCategory {
@@ -236,27 +236,47 @@ export const canWeAccessTheChannel = async (client: TelegramClient, user: User) 
 
 
 export async function loginInTelegram(clientInstance: TelegramClient | undefined) {
+	let isCancelled = false;
+	const runAuthStep = async (step: () => Promise<string>) => {
+		try {
+			return await step();
+		} catch (err) {
+			if (err instanceof AuthCancelledError) {
+				isCancelled = true;
+			}
+			throw err;
+		}
+	};
+
 	try {
 		if (!clientInstance) return;
 
-		let errCount = 0
+		let errCount = 0;
 		await clientInstance?.start({
-			phoneNumber: async () => await getPhoneNumber(),
-			password: async () => await getPassword(),
-			phoneCode: async () => await getCode(),
-			onError: (err) => {
-				console.error('Telegram login error:', err)
-				toast.error(err?.message)
-				if (errCount >= 3) {
-					throw err
+			phoneNumber: () => runAuthStep(getPhoneNumber),
+			password: () => runAuthStep(getPassword),
+			phoneCode: () => runAuthStep(getCode),
+			onError: async (err): Promise<boolean> => {
+				if (isCancelled || err instanceof AuthCancelledError) {
+					isCancelled = true;
+					return true;
 				}
-				errCount++
+				console.error('Telegram login error:', err);
+				toast.error(err?.message);
+				errCount++;
+				if (errCount >= 3) {
+					return true;
+				}
+				return false;
 			}
 		});
 
 		const session = clientInstance?.session.save() as unknown as string;
 		return session;
 	} catch (err) {
+		if (isCancelled || (err instanceof Error && err.message === 'AUTH_USER_CANCEL')) {
+			return undefined;
+		}
 		console.error('Error in loginInTelegram:', err);
 		if (err && typeof err == 'object' && 'message' in err) {
 			const message = (err?.message as string) ?? 'There was an error';
@@ -300,8 +320,9 @@ export const getCacheKey = (
 ) => {
 	if (category == 'image') {
 		const fileSmCacheKey = `${channelId}-${messageId}-${'small' satisfies MediaSize}-${category}`;
+		const fileMdCacheKey = `${channelId}-${messageId}-${'medium' satisfies MediaSize}-${category}`;
 		const fileLgCacheKey = `${channelId}-${messageId}-${'large' satisfies MediaSize}-${category}`;
-		return { fileSmCacheKey, fileLgCacheKey };
+		return { fileSmCacheKey, fileMdCacheKey, fileLgCacheKey };
 	}
 };
 
@@ -313,6 +334,35 @@ async function getCachedFile(cacheKey: string) {
 	return await fileCacheDb.fileCache.where('cacheKey').equals(cacheKey).first();
 }
 
+function getLargestThumbIndex(media: Message['media'] | MessageMediaPhoto): number | undefined {
+	let thumbs: readonly unknown[] | undefined;
+	if (media && 'document' in media && media.document && Array.isArray(media.document.thumbs)) {
+		thumbs = media.document.thumbs;
+	} else if (
+		media &&
+		'photo' in media &&
+		media.photo &&
+		'sizes' in media.photo &&
+		Array.isArray(media.photo.sizes)
+	) {
+		thumbs = media.photo.sizes;
+	}
+
+	if (!thumbs || thumbs.length === 0) return undefined;
+
+	let largestIndex = thumbs.length - 1;
+	let largestArea = 0;
+	for (let i = 0; i < thumbs.length; i++) {
+		const t = thumbs[i] as { w?: number; h?: number };
+		const area = (t.w ?? 0) * (t.h ?? 0);
+		if (area >= largestArea && area > 0) {
+			largestArea = area;
+			largestIndex = i;
+		}
+	}
+	return largestIndex;
+}
+
 export const downloadMedia = async (
 	{ user, messageId, size, mimeType, category }: DownloadMediaOptions,
 	client: TelegramClient | 'CONNECTING' | null
@@ -322,19 +372,30 @@ export const downloadMedia = async (
 
 	const cacheKeys = getCacheKey(user.channelId, messageId, category);
 	if (cacheKeys) {
-		const { fileLgCacheKey, fileSmCacheKey } = cacheKeys
+		const { fileLgCacheKey, fileMdCacheKey, fileSmCacheKey } = cacheKeys;
 		const fileLg = await getCachedFile(fileLgCacheKey);
-		if (fileLg && size === 'large') {
+		if (fileLg) {
 			const blob = fileLg.data;
 			const url = URL.createObjectURL(blob);
-			return { blob, url }
+			return { blob, url };
 		}
 
-		const fileSm = await getCachedFile(fileSmCacheKey);
-		if (fileSm && size === 'small') {
-			const blob = fileSm.data;
-			const url = URL.createObjectURL(blob);
-			return { blob, url }
+		if (size === 'medium') {
+			const fileMd = await getCachedFile(fileMdCacheKey);
+			if (fileMd) {
+				const blob = fileMd.data;
+				const url = URL.createObjectURL(blob);
+				return { blob, url };
+			}
+		}
+
+		if (size === 'small') {
+			const fileSm = await getCachedFile(fileSmCacheKey);
+			if (fileSm) {
+				const blob = fileSm.data;
+				const url = URL.createObjectURL(blob);
+				return { blob, url };
+			}
 		}
 	}
 
@@ -343,14 +404,17 @@ export const downloadMedia = async (
 	if (!media) return { notFound: true, blob: undefined, url: undefined };
 
 	try {
-		if (media)
-			return await handleMediaDownload(
-				client,
-				media,
-				size,
-				category == "image" ? (size === 'large' ? cacheKeys?.fileLgCacheKey : cacheKeys?.fileSmCacheKey) : undefined,
-				mimeType
-			);
+		if (media) {
+			const targetCacheKey =
+				category === 'image'
+					? size === 'large'
+						? cacheKeys?.fileLgCacheKey
+						: size === 'medium'
+							? cacheKeys?.fileMdCacheKey
+							: cacheKeys?.fileSmCacheKey
+					: undefined;
+			return await handleMediaDownload(client, media, size, targetCacheKey, mimeType);
+		}
 	} catch (err) {
 		console.error(err);
 	}
@@ -364,10 +428,16 @@ export const handleMediaDownload = async (
 	cacheKey?: string,
 	mimeType?: string
 ): Promise<{ blob: Blob, url: string } | null> => {
+	const thumb =
+		size === 'small'
+			? 0
+			: size === 'medium'
+				? getLargestThumbIndex(media)
+				: undefined;
 	const buffer = await client.downloadMedia(media as unknown as Api.TypeMessageMedia, {
-		thumb: size === 'small' ? 0 : undefined
+		thumb
 	});
-	const blob = new Blob([buffer as BlobPart], (mimeType ? { type: mimeType } : undefined));
+	const blob = new Blob([buffer as BlobPart], size === 'large' && mimeType ? { type: mimeType } : undefined);
 	if (cacheKey) {
 		fileCacheDb.fileCache.add({
 			id: Date.now(),
@@ -383,20 +453,8 @@ export const downloadVideoThumbnail = async (
 	client: TelegramClient,
 	media: Message['media']
 ) => {
-	if (!('document' in media) || !media.document) return;
-	const thumbs = media.document.thumbs;
-	if (!thumbs || thumbs.length === 0) return;
-
-	let largestIndex = 0;
-	let largestArea = 0;
-	for (let i = 0; i < thumbs.length; i++) {
-		const t = thumbs[i] as { w?: number; h?: number };
-		const area = (t.w ?? 0) * (t.h ?? 0);
-		if (area > largestArea) {
-			largestArea = area;
-			largestIndex = i;
-		}
-	}
+	const largestIndex = getLargestThumbIndex(media);
+	if (largestIndex === undefined) return;
 
 	const buffer = await client.downloadMedia(media as unknown as Api.TypeMessageMedia, {
 		thumb: largestIndex

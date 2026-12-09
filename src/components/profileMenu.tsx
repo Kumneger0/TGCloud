@@ -131,7 +131,7 @@ export default async function ProfileMenu() {
 							const logoutResult = await auth.api.signOut({
 								headers: await headers()
 							});
-							cookieStore.delete(USER_TELEGRAM_SESSION_COOKIE_NAME);
+							(await cookies()).delete(USER_TELEGRAM_SESSION_COOKIE_NAME);
 							if (logoutResult.success) {
 								redirect('/login');
 							}

@@ -5,6 +5,13 @@ import { PhoneNumberForm } from "@/components/telegram-auth/PhoneNumberForm"
 import { VerificationCodeForm } from "@/components/telegram-auth/VerificationCodeForm"
 import { PasswordForm } from "@/components/telegram-auth/PasswordForm"
 
+export class AuthCancelledError extends Error {
+    constructor(message = "Input cancelled") {
+        super(message)
+        this.name = "AuthCancelledError"
+    }
+}
+
 const getAuthInput = <T,>(params: {
     title: string
     render: (resolve: (value: T) => void, reject: (reason?: any) => void) => React.ReactNode
@@ -12,20 +19,32 @@ const getAuthInput = <T,>(params: {
     const { openModal, closeModal } = useGlobalModal.getState()
 
     return new Promise((resolve, reject) => {
+        let settled = false
+
+        const settle = (fn: () => void) => {
+            if (settled) return
+            settled = true
+            fn()
+        }
+
         openModal({
             title: params.title,
             forceDialog: true,
-            onClose: () => reject(new Error("Input cancelled")),
+            onClose: () => settle(() => reject(new AuthCancelledError("Input cancelled"))),
             content: params.render(
                 (value: T) => {
-                    useGlobalModal.setState({ onClose: undefined })
-                    closeModal()
-                    resolve(value)
+                    settle(() => {
+                        useGlobalModal.setState({ onClose: undefined })
+                        closeModal()
+                        resolve(value)
+                    })
                 },
                 (reason) => {
-                    useGlobalModal.setState({ onClose: undefined })
-                    closeModal()
-                    reject(reason || new Error("Input cancelled"))
+                    settle(() => {
+                        useGlobalModal.setState({ onClose: undefined })
+                        closeModal()
+                        reject(reason || new AuthCancelledError("Input cancelled"))
+                    })
                 }
             )
         })
@@ -38,7 +57,7 @@ export async function getPhoneNumber(): Promise<string> {
         render: (resolve, reject) => (
             <PhoneNumberForm 
                 onConfirm={resolve} 
-                onCancel={() => reject(new Error("Phone number entry cancelled"))} 
+                onCancel={() => reject(new AuthCancelledError("Phone number entry cancelled"))} 
             />
         )
     })
@@ -50,7 +69,7 @@ export async function getCode(): Promise<string> {
         render: (resolve, reject) => (
             <VerificationCodeForm 
                 onConfirm={resolve} 
-                onCancel={() => reject(new Error("Verification code entry cancelled"))} 
+                onCancel={() => reject(new AuthCancelledError("Verification code entry cancelled"))} 
             />
         )
     })
@@ -62,7 +81,7 @@ export async function getPassword(): Promise<string> {
         render: (resolve, reject) => (
             <PasswordForm 
                 onConfirm={resolve} 
-                onCancel={() => reject(new Error("Password entry cancelled"))} 
+                onCancel={() => reject(new AuthCancelledError("Password entry cancelled"))} 
             />
         )
     })

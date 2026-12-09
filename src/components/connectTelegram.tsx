@@ -9,7 +9,6 @@ import { disconnectActiveClient, withIsolatedTgClient } from '@/lib/getTgClient'
 import { loginInTelegram } from '@/lib/utils';
 import { useGlobalStore } from '@/store/global-store';
 import { AlertTriangle, Info, ShieldCheck } from 'lucide-react';
-import { useRouter } from 'next/navigation';
 import posthog from 'posthog-js';
 import { useState } from 'react';
 import { useFormStatus } from 'react-dom';
@@ -48,7 +47,6 @@ interface Props {
 }
 
 export default function Component({ user }: Props) {
-	const router = useRouter();
 	const [activeTab, setActiveTab] = useState<'bot' | 'user'>('user');
 	const [isUserLoading, setIsUserLoading] = useState(false);
 
@@ -121,7 +119,7 @@ export default function Component({ user }: Props) {
 									toast[saveResult.success ? 'success' : 'error'](saveResult.message);
 								if (saveResult.success) {
 									posthog.capture('userTelegramAccountConnect', { userId: user.id });
-									router.push('/files');
+									window.location.replace('/files');
 								}
 								return;
 							}
@@ -179,11 +177,11 @@ export default function Component({ user }: Props) {
 			const chat =
 				Array.isArray(result?.chats) && result.chats.length > 0 ? result.chats[0] : undefined;
 
-			if (chat?.id && chat?.accessHash) {
+			if (chat?.id != null && chat?.accessHash != null) {
 				return {
 					channelTitle,
-					id: chat.id,
-					accessHash: chat.accessHash
+					id: String(chat.id),
+					accessHash: String(chat.accessHash)
 				};
 			}
 		} catch (err) {
