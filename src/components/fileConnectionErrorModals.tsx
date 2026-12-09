@@ -2,7 +2,7 @@
 import { addToken, clearFilesAndChannelDetails, removeBotTokens, saveTelegramCredentials } from '@/actions';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { getTgClient } from '@/lib/getTgClient';
+import { clearCachedBotSession, withIsolatedTgClient } from '@/lib/getTgClient';
 import { useGlobalModal } from '@/store/global-modal';
 import { useGlobalStore } from '@/store/global-store';
 import { toast } from 'sonner';
@@ -156,6 +156,7 @@ export function BotTokenExpiredModalContent() {
 					const result = await removeBotTokens();
 					toast[result.success ? 'success' : 'error'](result.message);
 					if (result.success) {
+						clearCachedBotSession();
 						window.location.href = '/connect-telegram';
 					}
 				}
@@ -209,54 +210,56 @@ export function MissingBotTokenModalContent() {
 				return;
 			}
 
-			const getTgClientArgs: Parameters<typeof getTgClient>[0] = {
-				authType: 'bot',
-				botToken,
-				setBotRateLimit
-			};
+			await withIsolatedTgClient(
+				{
+					authType: 'bot',
+					botToken,
+					setBotRateLimit
+				},
+				async (client) => {
+					if (!client) {
+						toast.error('Invalid bot token');
+						return;
+					}
 
-			const client = await getTgClient(getTgClientArgs);
-			if (!client) {
-				toast.error('Invalid bot token');
-				return;
-			}
+					if (!client.connected) await client.connect();
 
-			if (!client.connected) await client.connect();
+					if (!user.channelId || !user.accessHash) {
+						toast.error('Something went wrong, please try again later');
+						return;
+					}
 
-			if (!user.channelId || !user.accessHash) {
-				toast.error('Something went wrong, please try again later');
-				return;
-			}
+					const channelId = user.channelId.startsWith('-100')
+						? user.channelId
+						: `-100${user.channelId}`;
 
-			const channelId = user.channelId.startsWith('-100')
-				? user.channelId
-				: `-100${user.channelId}`;
+					const entity = await client.getInputEntity(channelId);
+					const testMessage = await client?.sendMessage(entity, {
+						message: 'Successfully updated bot token'
+					});
 
-			const entity = await client.getInputEntity(channelId);
-			const testMessage = await client?.sendMessage(entity, {
-				message: 'Successfully updated bot token'
-			});
+					if (testMessage.id) {
+						void client.deleteMessages(entity, [testMessage.id], { revoke: true });
+						toast.success('Successfully updated bot token');
+						await addToken(botToken);
 
-			if (testMessage.id) {
-				void client.deleteMessages(entity, [testMessage.id], { revoke: true });
-				toast.success('Successfully updated bot token');
-				await addToken(botToken);
+						const id = (entity as unknown as { channelId: string })?.channelId;
+						const result = await saveTelegramCredentials({
+							accessHash: user.accessHash,
+							channelId: String(id),
+							channelTitle: user.channelTitle ?? ' ',
+							authType: 'bot'
+						});
 
-				const id = (entity as unknown as { channelId: string })?.channelId;
-				const result = await saveTelegramCredentials({
-					accessHash: user.accessHash,
-					channelId: String(id),
-					channelTitle: user.channelTitle ?? ' ',
-					authType: 'bot'
-				});
-
-				if (result.success) {
-					closeModal();
-					window.location.reload();
-				} else if (result.message) {
-					toast.error(result.message);
+						if (result.success) {
+							closeModal();
+							window.location.reload();
+						} else if (result.message) {
+							toast.error(result.message);
+						}
+					}
 				}
-			}
+			);
 		} catch (err) {
 			let userFriendlyMessage = 'Failed to add bot token. Ensure the bot is an admin in the channel.';
 			if (err instanceof Error) {

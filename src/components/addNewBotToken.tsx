@@ -1,7 +1,7 @@
 'use client';
 import { addToken, saveTelegramCredentials } from '@/actions';
 import { Button } from '@/components/ui/button';
-import { getTgClient } from '@/lib/getTgClient';
+import { withIsolatedTgClient } from '@/lib/getTgClient';
 import { useGlobalStore } from '@/store/global-store';
 import { useGlobalModal } from '@/store/global-modal';
 import { useState } from 'react';
@@ -40,52 +40,55 @@ function AddNewBotTokenForm() {
 								toast.error('Something went wrong, please try again later');
 								return;
 							};
-							const getTgClientArgs: Parameters<typeof getTgClient>[0] = {
-								authType: 'bot',
-								botToken,
-								setBotRateLimit
-							};
-							const client = await getTgClient(getTgClientArgs);
-							if (!client) {
-								toast.error('Invalid bot token');
-								return;
-							}
-							if (!client.connected) await client.connect()
-							if (!user.channelId || !user.accessHash) {
-								toast.error('Something went wrong, please try again later');
-								return;
-							}
-							const channelId = user.channelId.startsWith('-100')
-								? user.channelId
-								: `-100${user.channelId}`;
-
-							const entity = await client.getInputEntity(channelId);
-							const testMessage = await client?.sendMessage(
-								entity,
+							await withIsolatedTgClient(
 								{
-									message: 'You are successfully added new bot token'
+									authType: 'bot',
+									botToken,
+									setBotRateLimit
+								},
+								async (client) => {
+									if (!client) {
+										toast.error('Invalid bot token');
+										return;
+									}
+									if (!client.connected) await client.connect()
+									if (!user.channelId || !user.accessHash) {
+										toast.error('Something went wrong, please try again later');
+										return;
+									}
+									const channelId = user.channelId.startsWith('-100')
+										? user.channelId
+										: `-100${user.channelId}`;
+
+									const entity = await client.getInputEntity(channelId);
+									const testMessage = await client?.sendMessage(
+										entity,
+										{
+											message: 'You are successfully added new bot token'
+										}
+									);
+									if (testMessage.id) {
+										toast.success('You are successfully added new bot token');
+										await addToken(botToken);
+										const id = (
+											entity as unknown as {
+												channelId: string;
+											}
+										)?.channelId;
+										const result = await saveTelegramCredentials({
+											accessHash: user.accessHash,
+											channelId: String(id),
+											channelTitle: user.channelTitle ?? " ",
+											authType: 'bot'
+										});
+										result.message && toast[result.success ? "success" : "error"](result.message);
+										if (result.success) {
+											closeModal();
+											window.location.reload();
+										}
+									}
 								}
 							);
-							if (testMessage.id) {
-								toast.success('You are successfully added new bot token');
-								await addToken(botToken);
-								const id = (
-									entity as unknown as {
-										channelId: string;
-									}
-								)?.channelId;
-								const result = await saveTelegramCredentials({
-									accessHash: user.accessHash,
-									channelId: String(id),
-									channelTitle: user.channelTitle ?? " ",
-									authType: 'bot'
-								});
-								result.message && toast[result.success ? "success" : "error"](result.message);
-								if (result.success) {
-									closeModal();
-									window.location.reload();
-								}
-							}
 						} catch (err) {
 							toast.error('There was an error occured, please try again');
 							setError(

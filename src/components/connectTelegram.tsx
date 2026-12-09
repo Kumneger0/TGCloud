@@ -5,11 +5,10 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { db } from '@/db';
-import { getTgClient } from '@/lib/getTgClient';
+import { disconnectActiveClient, withIsolatedTgClient } from '@/lib/getTgClient';
 import { loginInTelegram } from '@/lib/utils';
 import { useGlobalStore } from '@/store/global-store';
 import { AlertTriangle, Info, ShieldCheck } from 'lucide-react';
-import { useRouter } from 'next/navigation';
 import posthog from 'posthog-js';
 import { useState } from 'react';
 import { useFormStatus } from 'react-dom';
@@ -48,104 +47,110 @@ interface Props {
 }
 
 export default function Component({ user }: Props) {
-	const router = useRouter();
 	const [activeTab, setActiveTab] = useState<'bot' | 'user'>('user');
 	const [isUserLoading, setIsUserLoading] = useState(false);
 
 	const setBotRateLimit = useGlobalStore((state) => state.setBotRateLimit);
+	const setClient = useGlobalStore((state) => state.setClient);
+	const setCanAccessChannel = useGlobalStore((state) => state.setCanAccessChannel);
 
 	async function connectTelegramUser() {
 		try {
 			setIsUserLoading(true);
+			await disconnectActiveClient();
+			setClient(null);
+			setCanAccessChannel(false);
 
-			let newSession: string | undefined;
+			await withIsolatedTgClient(
+				{
+					stringSession: user.telegramSession ?? '',
+					authType: 'user'
+				},
+				async (clientInstance) => {
+					let newSession: string | undefined;
 
-			const clientInstance = await getTgClient({
-				stringSession: user.telegramSession ?? '',
-				authType: 'user'
-			});
-
-			if (!clientInstance) {
-				toast.error('Failed to initialize Telegram client');
-				return;
-			}
-
-			if (!user.telegramSession) {
-				newSession = await loginInTelegram(clientInstance);
-				if (!newSession) {
-					setIsUserLoading(false);
-					return;
-				}
-			}
-
-			if (!clientInstance?.connected) {
-				await clientInstance?.connect();
-			}
-
-			const tgUserSession = newSession ?? user.telegramSession;
-
-			if (!tgUserSession) {
-				toast.error('There was an error while connecting to telegram');
-				return;
-			}
-
-			if (user.channelId && user.accessHash) {
-				try {
-					const channelId = user.channelId.startsWith('-100')
-						? user.channelId
-						: `-100${user.channelId}`;
-					const entity = await clientInstance.getInputEntity(channelId);
-					const testMessage =
-						'This is test to message to verify that we can still access this channel';
-					const result = await clientInstance.sendMessage(entity, {
-						message: testMessage
-					});
-
-					if (result.id) {
-						clientInstance.deleteMessages(entity, [result.id], { revoke: true }).catch((err) => {
-							console.error(err);
-						});
-						const saveResult = await saveTelegramCredentials({
-							session: tgUserSession,
-							accessHash: user.accessHash,
-							channelId: user.channelId,
-							channelTitle: user.channelTitle || user.name + 'Drive',
-							authType: 'user'
-						});
-						saveResult.message &&
-							toast[saveResult.success ? 'success' : 'error'](saveResult.message);
-						if (saveResult.success) {
-							posthog.capture('userTelegramAccountConnect', { userId: user.id });
-							router.push('/files');
-						}
+					if (!clientInstance) {
+						toast.error('Failed to initialize Telegram client');
 						return;
 					}
-				} catch (err) {
-					console.error(err);
+
+					if (!user.telegramSession) {
+						newSession = await loginInTelegram(clientInstance);
+						if (!newSession) {
+							return;
+						}
+					}
+
+					if (!clientInstance?.connected) {
+						await clientInstance?.connect();
+					}
+
+					const tgUserSession = newSession ?? user.telegramSession;
+
+					if (!tgUserSession) {
+						toast.error('There was an error while connecting to telegram');
+						return;
+					}
+
+					if (user.channelId && user.accessHash) {
+						try {
+							const channelId = user.channelId.startsWith('-100')
+								? user.channelId
+								: `-100${user.channelId}`;
+							const entity = await clientInstance.getInputEntity(channelId);
+							const testMessage =
+								'This is test to message to verify that we can still access this channel';
+							const result = await clientInstance.sendMessage(entity, {
+								message: testMessage
+							});
+
+							if (result.id) {
+								clientInstance.deleteMessages(entity, [result.id], { revoke: true }).catch((err) => {
+									console.error(err);
+								});
+								const saveResult = await saveTelegramCredentials({
+									session: tgUserSession,
+									accessHash: user.accessHash,
+									channelId: user.channelId,
+									channelTitle: user.channelTitle || user.name + 'Drive',
+									authType: 'user'
+								});
+								saveResult.message &&
+									toast[saveResult.success ? 'success' : 'error'](saveResult.message);
+								if (saveResult.success) {
+									posthog.capture('userTelegramAccountConnect', { userId: user.id });
+									window.location.replace('/files');
+								}
+								return;
+							}
+						} catch (err) {
+							console.error(err);
+						}
+					}
+
+					const channelDetails = await createTelegramChannel(clientInstance);
+
+					if (channelDetails) {
+						toast.success('Channel created');
+
+						const { accessHash, channelTitle, id } = channelDetails;
+						const result = await saveTelegramCredentials({
+							session: tgUserSession,
+							accessHash,
+							channelId: id,
+							channelTitle,
+							authType: 'user'
+						});
+
+						if (result.success) {
+							posthog.capture('userTelegramAccountConnect', { userId: user.id });
+						}
+
+						toast[result.success ? 'success' : 'error'](result.message);
+						window.location.href = '/files';
+					}
 				}
-			}
-
-			const channelDetails = await createTelegramChannel(clientInstance);
-
-			if (channelDetails) {
-				toast.success('Channel created');
-
-				const { accessHash, channelTitle, id } = channelDetails;
-				const result = await saveTelegramCredentials({
-					session: tgUserSession,
-					accessHash,
-					channelId: id,
-					channelTitle,
-					authType: 'user'
-				});
-
-				if (result.success) {
-					posthog.capture('userTelegramAccountConnect', { userId: user.id });
-				}
-
-				toast[result.success ? 'success' : 'error'](result.message);
-				window.location.href = '/files';
-			}
+			);
 		} catch (err) {
 			console.error(err);
 			if (err instanceof Error) {
@@ -172,11 +177,11 @@ export default function Component({ user }: Props) {
 			const chat =
 				Array.isArray(result?.chats) && result.chats.length > 0 ? result.chats[0] : undefined;
 
-			if (chat?.id && chat?.accessHash) {
+			if (chat?.id != null && chat?.accessHash != null) {
 				return {
 					channelTitle,
-					id: chat.id,
-					accessHash: chat.accessHash
+					id: String(chat.id),
+					accessHash: String(chat.accessHash)
 				};
 			}
 		} catch (err) {
@@ -361,49 +366,55 @@ export default function Component({ user }: Props) {
 													return;
 												}
 
-												const getTgClientArgs: Parameters<typeof getTgClient>[0] = {
-													authType: 'bot',
-													botToken: (botToken as string | undefined) || undefined,
-													setBotRateLimit
-												};
-
 												try {
-													const client = await getTgClient(getTgClientArgs);
-													if (!client) {
-														toast.error('Failed to connect to telegram');
-														return;
-													}
-													const dialogs = await client?.getInputEntity(
-														String(channelId) as EntityLike
-													);
-													const id = (dialogs as unknown as { channelId: string })?.channelId;
-													const accessHash = (dialogs as unknown as { accessHash: string })
-														?.accessHash;
-													const sentMessage = await client?.sendMessage(channelId as EntityLike, {
-														message:
-															' Yay! You have successfully connected your Telegram channel with our platform! '
-													});
-													if (sentMessage?.id) {
-														if (id == null || accessHash == null) {
-															toast.error(
-																'Failed to retrieve channel ID or access hash. Please check Bot permissions.'
+													await disconnectActiveClient();
+													setClient(null);
+													setCanAccessChannel(false);
+
+													await withIsolatedTgClient(
+														{
+															authType: 'bot',
+															botToken: (botToken as string | undefined) || undefined,
+															setBotRateLimit
+														},
+														async (client) => {
+															if (!client) {
+																toast.error('Failed to connect to telegram');
+																return;
+															}
+															const dialogs = await client?.getInputEntity(
+																String(channelId) as EntityLike
 															);
-															return;
+															const id = (dialogs as unknown as { channelId: string })?.channelId;
+															const accessHash = (dialogs as unknown as { accessHash: string })
+																?.accessHash;
+															const sentMessage = await client?.sendMessage(channelId as EntityLike, {
+																message:
+																	' Yay! You have successfully connected your Telegram channel with our platform! '
+															});
+															if (sentMessage?.id) {
+																if (id == null || accessHash == null) {
+																	toast.error(
+																		'Failed to retrieve channel ID or access hash. Please check Bot permissions.'
+																	);
+																	return;
+																}
+																const result = await saveTelegramCredentials({
+																	channelId: String(id),
+																	accessHash: String(accessHash),
+																	channelTitle: '',
+																	botToken: (botToken as string | null) || undefined,
+																	authType: 'bot'
+																});
+																if (!result.success) {
+																	toast.error(result.message);
+																	return;
+																}
+																toast.success('Channel Connected Successfully');
+																typeof window !== 'undefined' && window.location.replace('/files');
+															}
 														}
-														const result = await saveTelegramCredentials({
-															channelId: String(id),
-															accessHash: String(accessHash),
-															channelTitle: '',
-															botToken: (botToken as string | null) || undefined,
-															authType: 'bot'
-														});
-														if (!result.success) {
-															toast.error(result.message);
-															return;
-														}
-														toast.success('Channel Connected Successfully');
-														typeof window !== 'undefined' && window.location.replace('/files');
-													}
+													);
 												} catch (err) {
 													toast.error('Failed to connect channel. Check ID and Bot permissions.');
 													console.error(err);
