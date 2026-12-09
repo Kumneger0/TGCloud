@@ -5,7 +5,12 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { fileCacheDb } from '@/lib/dexie';
-import { getTgClient } from '@/lib/getTgClient';
+import {
+	disconnectActiveClient,
+	getTgClient,
+	onActiveSessionReleased,
+	withIsolatedTgClient
+} from '@/lib/getTgClient';
 import { withTelegramConnection } from '@/lib/telegramMutex';
 import Message, { FileItem, FilesData, GetAllFilesReturnType, User } from '@/lib/types';
 import {
@@ -45,7 +50,6 @@ import { useGlobalModal } from '@/store/global-modal';
 import { useGlobalStore } from '@/store/global-store';
 import { useQuery } from '@tanstack/react-query';
 import React from 'react';
-import { TelegramClient } from 'telegram';
 import { ChannelAccessDeniedModalContent } from './fileConnectionErrorModals';
 import { SyncFromTelegramModal } from './SyncFromTelegramModal';
 import { useErrorHandler } from '@/hooks/useErrorHandler';
@@ -65,14 +69,38 @@ function Files({
 	const botRateLimit = useGlobalStore((state) => state.botRateLimit);
 	const isSwitchingFolder = useGlobalStore((state) => state.isSwitchingFolder);
 	const setClient = useGlobalStore((s) => s.setClient);
+	const setCanAccessChannel = useGlobalStore((s) => s.setCanAccessChannel);
 	const { handleError } = useErrorHandler();
 
 	const [error, setError] = useState<string | null>(null);
 	const [isPending, setIsPending] = useState(false);
+	const [reconnectTick, setReconnectTick] = useState(0);
+	const wasReleasedRef = useRef(false);
 	const client = useGlobalStore((s) => s.client);
 	const { closeModal, openModal } = useGlobalModal();
 	const router = useRouter();
 	const setUserTgInfo = useGlobalStore((s) => s.setUserTgInfo);
+
+	useEffect(() => {
+		const unsubscribe = onActiveSessionReleased(() => {
+			wasReleasedRef.current = true;
+			setClient(null);
+			setCanAccessChannel(false);
+		});
+
+		const handleVisibilityChange = () => {
+			if (document.visibilityState === 'visible' && wasReleasedRef.current) {
+				wasReleasedRef.current = false;
+				setReconnectTick((tick) => tick + 1);
+			}
+		};
+
+		document.addEventListener('visibilitychange', handleVisibilityChange);
+		return () => {
+			unsubscribe();
+			document.removeEventListener('visibilitychange', handleVisibilityChange);
+		};
+	}, [setCanAccessChannel, setClient]);
 
 	const openSyncModal = () => {
 		openModal({
@@ -92,10 +120,12 @@ function Files({
 	};
 
 	useEffect(() => {
-		const getClient = async () => {
+		let cancelled = false;
+
+		const initClient = async () => {
 			if (!user) return;
 			setIsPending(true);
-			const getTgClientArgs: Parameters<typeof getTgClient>[0] | null =
+			const getTgClientArgs: Parameters<typeof getTgClient>[0] =
 				user.authType === 'user' && user.telegramSession
 					? {
 							authType: 'user',
@@ -109,17 +139,29 @@ function Files({
 
 			try {
 				const telegramClient = await getTgClient(getTgClientArgs);
+				if (cancelled) return;
 
 				if (telegramClient) {
-					if (!telegramClient?.connected) await telegramClient.connect();
-					const whoAmI = await telegramClient.getMe();
+					const storeState = useGlobalStore.getState();
+					if (
+						storeState.client === telegramClient &&
+						storeState.userTgInfo &&
+						storeState.canAccessChannel
+					) {
+						return;
+					}
+
+					const { whoAmI, canWeAccess } = await withTelegramConnection(telegramClient, async (c) => {
+						const whoAmI = await c.getMe();
+						const canWeAccess = await canWeAccessTheChannel(c, user);
+						return { whoAmI, canWeAccess };
+					});
+					if (cancelled) return;
+
 					setUserTgInfo(whoAmI);
 
-					const canWeAccess = await withTelegramConnection(telegramClient, (client) =>
-						canWeAccessTheChannel(client, user)
-					);
-
 					if (!canWeAccess) {
+						setCanAccessChannel(false);
 						openModal({
 							forceDialog: true,
 							content: (
@@ -133,13 +175,18 @@ function Files({
 						setError("We couldn't access your Telegram channel.");
 						return;
 					}
+
+					setCanAccessChannel(true);
 					setClient(telegramClient);
 				}
 
 				if (!telegramClient) {
+					setCanAccessChannel(false);
 					setError('Failed to connnect to telegram');
 				}
 			} catch (err) {
+				if (cancelled) return;
+				setCanAccessChannel(false);
 				const message = handleError(err, {
 					onReconnect: async () => {
 						setIsUserLoading(true);
@@ -148,12 +195,17 @@ function Files({
 				});
 				setError(message ?? 'Failed to connnect to telegram');
 			} finally {
-				setIsPending(false);
+				if (!cancelled) {
+					setIsPending(false);
+				}
 			}
 		};
 
-		getClient();
-	}, [user?.telegramSession, user?.authType, client?.connected]);
+		initClient();
+		return () => {
+			cancelled = true;
+		};
+	}, [user?.id, user?.telegramSession, user?.authType, user?.channelId, reconnectTick]);
 
 	const [isUserLoading, setIsUserLoading] = useState(false);
 	const [selectedFiles, setSelectedFiles] = useState<typeof files>([]);
@@ -180,55 +232,52 @@ function Files({
 		[setSelectedFiles]
 	);
 
-	const getClient = useCallback(async () => {
-		return await getTgClient({
-			stringSession: '',
-			authType: 'user'
-		});
-	}, []);
-
 	async function connectTelegramUser() {
 		try {
 			if (!user) return;
 			setIsUserLoading(true);
 
-			const clientInstance = await getClient();
-			if (!clientInstance) {
-				toast.error('Failed to initialize Telegram client');
-				return;
-			}
+			await disconnectActiveClient();
+			setClient(null);
+			setCanAccessChannel(false);
 
-			const newSession = await loginInTelegram(clientInstance);
-			if (!newSession) {
-				setIsUserLoading(false);
-				return;
-			}
-
-			if (!clientInstance?.connected) {
-				await clientInstance?.connect();
-			}
-
-			if (!newSession) {
-				toast.error('There was an error while connecting to telegram');
-				return;
-			}
-
-			if (user.channelId && user.accessHash) {
-				const result = await saveTelegramCredentials({
-					session: newSession,
-					accessHash: user.accessHash,
-					channelId: user.channelId,
-					channelTitle: user.channelTitle ?? user.name + 'Drive',
+			await withIsolatedTgClient(
+				{
+					stringSession: '',
 					authType: 'user'
-				});
-				if (!result.success) {
-					toast.error(result.message);
-					return;
+				},
+				async (clientInstance) => {
+					if (!clientInstance) {
+						toast.error('Failed to initialize Telegram client');
+						return;
+					}
+
+					const newSession = await loginInTelegram(clientInstance);
+					if (!newSession) {
+						return;
+					}
+
+					if (!clientInstance?.connected) {
+						await clientInstance?.connect();
+					}
+
+					if (user.channelId && user.accessHash) {
+						const result = await saveTelegramCredentials({
+							session: newSession,
+							accessHash: user.accessHash,
+							channelId: user.channelId,
+							channelTitle: user.channelTitle ?? user.name + 'Drive',
+							authType: 'user'
+						});
+						if (!result.success) {
+							toast.error(result.message);
+							return;
+						}
+						posthog.capture('userTelegramAccountConnect', { userId: user.id });
+						window.location.reload();
+					}
 				}
-				posthog.capture('userTelegramAccountConnect', { userId: user.id });
-				window.location.reload();
-				return;
-			}
+			);
 		} catch (err) {
 			console.error(err);
 			if (err instanceof Error) {
@@ -522,10 +571,11 @@ export default Files;
 
 const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; user: User }) {
 	const client = useGlobalStore((s) => s.client);
-	const [largeURL, setLargeURL] = useState<string | null>(null);
 	const { openModal, closeModal } = useGlobalModal();
-	const { data, isPending, error } = useQuery<{ notFound?: boolean; url?: string }>({
+	const { handleError } = useErrorHandler();
+	const { data, isLoading: imageIsLoading, error } = useQuery<{ notFound?: boolean; url?: string }>({
 		queryKey: ['file', file.id],
+		enabled: !!client && !!user && file.category === 'image',
 		queryFn: async () => {
 			if (!client || !user) return { notFound: false, url: undefined };
 			if (file.category === 'image') {
@@ -549,26 +599,29 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 
 	const {
 		data: videoData,
-		isPending: videoIsPending,
+		isLoading: videoIsLoading,
 		error: videoError
 	} = useQuery<{ thumbnail?: string; notFound?: boolean }>({
 		queryKey: ['video', file.id],
+		enabled: !!client && !!user && file.category === 'video',
 		queryFn: async () => {
 			try {
 				if (!client || !user) return { notFound: false, thumbnail: undefined };
 				if (file.category == 'video') {
-					const media = (await getMessage({
-						client,
-						messageId: file.fileTelegramId,
-						user: user as NonNullable<User>
-					})) as Message['media'] | null | undefined;
+					return await withTelegramConnection(client, async (tgClient) => {
+						const media = (await getMessage({
+							client: tgClient,
+							messageId: file.fileTelegramId,
+							user: user as NonNullable<User>
+						})) as Message['media'] | null | undefined;
 
-					if (!media) {
-						return { notFound: true };
-					}
+						if (!media) {
+							return { notFound: true };
+						}
 
-					const thumbnail = await downloadVideoThumbnail(client, media);
-					return { thumbnail: thumbnail?.url, notFound: false };
+						const thumbnail = await downloadVideoThumbnail(tgClient, media);
+						return { thumbnail: thumbnail?.url, notFound: false };
+					});
 				}
 				return { thumbnail: undefined };
 			} catch (err) {
@@ -578,39 +631,8 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 		}
 	});
 
-	useEffect(() => {
-		const runIdle = window.requestIdleCallback ?? ((cb) => setTimeout(cb, 0));
-		const cancelIdle = window.cancelIdleCallback ?? ((id) => clearTimeout(id));
-
-		const idleId = runIdle(async () => {
-			try {
-				if (!client || !user) return;
-				if (file.category == 'image') {
-					const largeURL = await withTelegramConnection(client, async (client) => {
-						const result = await downloadMedia(
-							{
-								user,
-								messageId: file?.fileTelegramId,
-								size: 'large',
-								category: file.category as MediaCategory,
-								mimeType: file.mimeType
-							},
-							client
-						);
-						return { ...result, notFound: result?.notFound ?? false };
-					});
-					setLargeURL(largeURL?.url ?? null);
-				}
-			} catch (err) {
-				handleError(err, { onReconnect: () => window.location.reload() });
-			}
-		});
-		return () => cancelIdle(idleId);
-	}, []);
-
-	const url = file.category === 'video' ? videoData?.thumbnail : (largeURL ?? data?.url);
+	const url = file.category === 'video' ? videoData?.thumbnail : data?.url;
 	const notFound = data?.notFound || videoData?.notFound;
-	const { handleError } = useErrorHandler();
 
 	if (!user) return null;
 
@@ -671,10 +693,10 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 					console.error(err);
 				}
 
-				const promies = async () =>
-					await withTelegramConnection(client, async (client) => {
-						await Promise.all([deleteFile(file.id), deleteItem(user, file.fileTelegramId, client)]);
-					});
+				const promies = async () => {
+					await deleteItem(user, file.fileTelegramId, client);
+					await deleteFile(file.id);
+				};
 
 				toast.promise(promies, {
 					loading: 'please wait',
@@ -715,7 +737,7 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 				)}
 				<span className="sr-only">View file</span>
 				<div className="w-full min-w-full flex-1 aspect-square relative bg-muted rounded-t-lg overflow-hidden">
-					{(isPending || videoIsPending) && (
+					{(imageIsLoading || videoIsLoading) && (
 						<div className="absolute inset-0 z-20 flex items-center justify-center bg-background/50 backdrop-blur-[2px]">
 							<Loader2 className="h-8 w-8 animate-spin text-primary" />
 						</div>
@@ -729,6 +751,7 @@ const EachFile = React.memo(function EachFile({ file, user }: { file: FileItem; 
 								<ImagePreviewModal
 									fileData={{ ...file, category: 'image' }}
 									url={url || getFilePlaceholder(file) || ''}
+									user={user}
 								/>
 							}
 						>
@@ -988,18 +1011,43 @@ VideoMediaView.displayName = 'VideoMediaView';
 
 function ImagePreviewModal({
 	fileData,
-	url
+	url,
+	user
 }: {
 	fileData: Omit<FilesData[number], 'category'> & { category: 'image' };
 	url: string;
+	user: User;
 }) {
+	const client = useGlobalStore((s) => s.client);
+
+	const { data: largeData } = useQuery<{ url?: string }>({
+		queryKey: ['file-large', fileData.id],
+		enabled: !!client && !!user,
+		queryFn: async () => {
+			if (!client || !user) return { url: undefined };
+			return await withTelegramConnection(client, async (tgClient) => {
+				const result = await downloadMedia(
+					{
+						user,
+						messageId: fileData.fileTelegramId,
+						size: 'large',
+						category: 'image',
+						mimeType: fileData.mimeType
+					},
+					tgClient
+				);
+				return { url: result?.url };
+			});
+		}
+	});
+
 	return (
 		<div className="flex flex-col h-full">
 			<div className="flex-1 overflow-y-auto">
 				<div className="relative aspect-video">
 					<Image
 						property="1"
-						src={url}
+						src={largeData?.url || url}
 						alt={fileData.fileName}
 						width={1920}
 						height={1080}

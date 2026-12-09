@@ -1,4 +1,5 @@
 'use client';
+import { withTelegramConnection } from '@/lib/telegramMutex';
 import Message from '@/lib/types';
 import { getMessage } from '@/lib/utils';
 import { streamMedia } from '@/lib/video-stream';
@@ -45,15 +46,14 @@ export default function GlobalAudioPlayer() {
                 if (!client) {
                     return;
                 };
-                if (!client.connected) {
-                    await client.connect();
-                }
                 updateAudioPlayer({ isLoading: true })
-                const message = await getMessage({
-                    client: client,
-                    messageId: fileId,
-                    user: user,
-                });
+                const message = await withTelegramConnection(client, (tgClient) =>
+                    getMessage({
+                        client: tgClient,
+                        messageId: fileId,
+                        user: user,
+                    })
+                );
                 if (!message) throw new Error('Message not found');
                 console.log('message', message)
 

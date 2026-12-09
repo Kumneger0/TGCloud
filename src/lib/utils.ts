@@ -1,5 +1,6 @@
 import { uploadFile } from '@/actions';
 import { fileCacheDb } from '@/lib/dexie';
+import { withTelegramConnection } from '@/lib/telegramMutex';
 import Message, { FileItem, MessageMediaPhoto } from '@/lib/types';
 import { UploadProgress } from '@/store/global-store';
 import { type ClassValue, clsx } from 'clsx';
@@ -7,8 +8,7 @@ import { ReadonlyURLSearchParams } from 'next/navigation';
 import { twMerge } from 'tailwind-merge';
 import { Api, TelegramClient } from 'telegram';
 import { EntityLike } from 'telegram/define';
-import { RPCError } from 'telegram/errors';
-import { TELEGRAM_ERRORS } from './consts';
+import { TELEGRAM_AUTH_INVALID_ERRORS } from './consts';
 import { getCode, getPassword, getPhoneNumber } from './telegramAuthHelpers';
 import { ChannelDetails, User } from './types';
 import { toast } from 'sonner';
@@ -23,7 +23,7 @@ export function getMediaCategory(mimeType: string): MediaCategory {
 	return 'document';
 }
 
-export const telegramErrorMessagesThatNeedReLogin = ["SESSION_REVOKED", "AUTH_KEY_DUPLICATED", "AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID", "USER_DEACTIVATED", "SESSION_EXPIRED"]
+export const telegramErrorMessagesThatNeedReLogin = TELEGRAM_AUTH_INVALID_ERRORS;
 
 export const QUERY_KEYS = {
 	audio: (id: number) => `${"audio-media-view-" as const}${id}` as const,
@@ -56,6 +56,16 @@ export function formatBytes(bytes: number) {
 	return `${(bytes / GB).toFixed(2)} GB`;
 }
 
+async function getChannelInputEntity(tgClient: TelegramClient, user: User) {
+	if (!user || !user.channelId) {
+		throw new Error('User channel ID is missing');
+	}
+	const normalizedId = user.channelId.startsWith('-100')
+		? user.channelId
+		: `-100${user.channelId}`;
+	return await tgClient.getInputEntity(normalizedId);
+}
+
 export async function uploadFiles(
 	formData: FormData,
 	user: User,
@@ -66,17 +76,18 @@ export async function uploadFiles(
 	if (!client) {
 		throw new Error('Failed to initialize Telegram client');
 	}
-
-	if (!client.connected) await client.connect();
+	if (!user || !user.channelId) {
+		throw new Error('User channel ID is missing');
+	}
 
 	const files = formData.getAll('files') as File[];
-	try {
-		for (let index = 0; index < files.length; index++) {
-			const file = files[index];
+	for (let index = 0; index < files.length; index++) {
+		const file = files[index];
 
-			const toUpload = await client.uploadFile({
+		const result = await withTelegramConnection(client, async (tgClient) => {
+			const toUpload = await tgClient.uploadFile({
 				file: file,
-				workers: 5,
+				workers: 1,
 				onProgress: (progress) => {
 					onProgress?.({
 						itemName: file.name,
@@ -87,37 +98,24 @@ export async function uploadFiles(
 				}
 			});
 
-			if (!user || !user.channelId) throw new Error('User channel ID is missing');
-			const channelId = user.channelId;
-			const normalizedId = channelId.startsWith('-100')
-				? channelId
-				: `-100${channelId}`;
-			const entity = await client.getInputEntity(normalizedId);
+			const entity = await getChannelInputEntity(tgClient, user);
 
-			const result = await client.sendFile(entity, {
+			return await tgClient.sendFile(entity, {
 				file: toUpload,
 				forceDocument: !file.type.startsWith('audio')
 			});
+		});
 
-			await uploadFile({
-				fileName: file.name,
-				mimeType: file.type,
-				size: BigInt(file.size),
-				url: !user?.hasPublicTgChannel
-					? `https://t.me/c/${user?.channelId}/${result?.id}`
-					: `https://t.me/${user?.channelUsername}/${result?.id}`,
-				fileTelegramId: result.id,
-				folderId
-			});
-		}
-	} catch (err) {
-		if (err instanceof RPCError) {
-			const descreption =
-				TELEGRAM_ERRORS[err.errorMessage as keyof typeof TELEGRAM_ERRORS].description;
-			toast.error(descreption);
-		}
-	} finally {
-		await client.disconnect();
+		await uploadFile({
+			fileName: file.name,
+			mimeType: file.type,
+			size: BigInt(file.size),
+			url: !user?.hasPublicTgChannel
+				? `https://t.me/c/${user?.channelId}/${result?.id}`
+				: `https://t.me/${user?.channelUsername}/${result?.id}`,
+			fileTelegramId: result.id,
+			folderId
+		});
 	}
 }
 
@@ -127,21 +125,15 @@ export async function deleteItem(
 	client: TelegramClient | undefined
 ) {
 	if (!client) {
-		toast.error('Failed to initialize Telegram client');
-		return;
+		throw new Error('Failed to initialize Telegram client');
+	}
+	if (!user || !user.channelId) {
+		throw new Error('User channel ID is missing');
 	}
 
-	if (!client.connected) await client.connect();
-
-	try {
-		if (!user || !user.channelId) throw new Error('User channel ID is missing');
-		const channelId = user.channelId;
-		const normalizedId = channelId.startsWith('-100')
-			? channelId
-			: `-100${channelId}`;
-
-		const entity = await client.getInputEntity(normalizedId);
-		const affectedMessages = await client.deleteMessages(
+	return await withTelegramConnection(client, async (tgClient) => {
+		const entity = await getChannelInputEntity(tgClient, user);
+		const affectedMessages = await tgClient.deleteMessages(
 			entity,
 			Array.isArray(postId) ? postId.map(Number) : [Number(postId)],
 			{
@@ -149,11 +141,7 @@ export async function deleteItem(
 			}
 		);
 		return affectedMessages;
-	} catch (err) {
-		throw err
-	} finally {
-		await client.disconnect();
-	}
+	});
 }
 
 

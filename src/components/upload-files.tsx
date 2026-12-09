@@ -1,4 +1,6 @@
 import { Button } from '@/components/ui/button';
+import { useErrorHandler } from '@/hooks/useErrorHandler';
+import { TELEGRAM_ERRORS } from '@/lib/consts';
 import { User } from '@/lib/types';
 import { formatBytes, uploadFiles } from '@/lib/utils';
 import { useGlobalModal } from '@/store/global-modal';
@@ -7,6 +9,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useState } from 'react';
 import { useFormStatus } from 'react-dom';
 import Dropzone from 'react-dropzone';
+import { RPCError } from 'telegram/errors';
 import { CloudUploadIcon, FileIcon, TrashIcon, UploadIcon, XIcon } from './Icons/icons';
 import { toast } from 'sonner';
 
@@ -28,6 +31,7 @@ export const UploadFiles = ({
 	const setUploadProgress = useGlobalStore((state) => state.setUploadProgress);
 	const client = useGlobalStore(s => s.client)
 	const { closeModal } = useGlobalModal();
+	const { handleError } = useErrorHandler();
 
 	const handleDrop = (acceptedFiles: File[]) => {
 		const files = acceptedFiles.map((file) => ({
@@ -50,7 +54,20 @@ export const UploadFiles = ({
 			return uploadFiles(formData, user, setUploadProgress, client, folderId);
 		}, {
 			loading: 'please wait',
-			error: 'We apologize, but there was an error uploading your files',
+			error: (err) => {
+				const handledMessage = handleError(err, {
+					silentFallback: true,
+					onReconnect: () => window.location.reload()
+				});
+				if (handledMessage) return handledMessage;
+				if (err instanceof RPCError) {
+					const knownError = TELEGRAM_ERRORS[err.errorMessage as keyof typeof TELEGRAM_ERRORS];
+					if (knownError?.description) return knownError.description;
+				}
+				return err instanceof Error
+					? err.message
+					: 'We apologize, but there was an error uploading your files';
+			},
 			success: 'File Uploaded',
 			position: 'top-right',
 			finally: () => {

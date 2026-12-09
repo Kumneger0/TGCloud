@@ -525,16 +525,17 @@ function SyncCandidatePreview({ c }: { c: SyncCandidate }) {
 					return result?.url;
 				}
 				if (c.category === 'video') {
-					const media = await withTelegramConnection(client, async (client) => {
-						return await getMessage({
-							client,
+					return await withTelegramConnection(client, async (tgClient) => {
+						const media = (await getMessage({
+							client: tgClient,
 							messageId: c.fileTelegramId,
 							user
-						}) as Message['media'] | undefined
+						})) as Message['media'] | undefined;
+						if (media) {
+							return (await downloadVideoThumbnail(tgClient, media))?.url;
+						}
+						return getFilePlaceholder({ category: c.category, mimeType: c.mimeType });
 					});
-					if (media) {
-						return (await downloadVideoThumbnail(client, media))?.url
-					}
 				}
 				return getFilePlaceholder({ category: c.category, mimeType: c.mimeType })
 			} catch (err) {

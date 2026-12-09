@@ -11,12 +11,14 @@ export async function withTelegramConnection<T>(
 		throw new Error('Telegram client is not initialized');
 	}
 
-	const isConnected = client.connected ?? (await client.connect());
-	if (!isConnected) {
-		throw new Error('Telegram client is not connected');
-	}
 	const release = await telegramMutex.acquire();
 	try {
+		if (!client.connected) {
+			await client.connect();
+		}
+		if (!client.connected) {
+			throw new Error('Telegram client is not connected');
+		}
 		const result = await operation(client);
 		return result;
 	} catch (error) {
