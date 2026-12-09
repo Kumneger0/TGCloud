@@ -10,7 +10,7 @@ import {
     AlertDialogTitle,
     AlertDialogTrigger
 } from '@/components/ui/alert-dialog';
-import { getTgClient } from '@/lib/getTgClient';
+import { disconnectActiveClient, withIsolatedTgClient } from '@/lib/getTgClient';
 import { loginInTelegram } from '@/lib/utils';
 import { useGlobalStore } from '@/store/global-store';
 import { Bot, Loader2, User as UserIcon } from 'lucide-react';
@@ -35,6 +35,8 @@ export function ModeSwitcher({ authType, hasBotTokens, telegramSession, user }: 
     const [botToken, setBotToken] = useState('');
     const { handleError } = useErrorHandler()
     const setBotRateLimit = useGlobalStore((state) => state.setBotRateLimit);
+    const setClient = useGlobalStore((state) => state.setClient);
+    const setCanAccessChannel = useGlobalStore((state) => state.setCanAccessChannel);
     const targetMode = authType === 'bot' ? 'user' : 'bot';
     const requiresBotToken = !hasBotTokens && targetMode === 'bot'
 
@@ -51,68 +53,72 @@ export function ModeSwitcher({ authType, hasBotTokens, telegramSession, user }: 
 
         setIsVerifying(true);
         try {
-            const client = await getTgClient(
+            await disconnectActiveClient();
+            setClient(null);
+            setCanAccessChannel(false);
+
+            await withIsolatedTgClient(
                 targetMode === 'user'
                     ? { authType: 'user', stringSession: telegramSession || '' }
                     : {
                         authType: 'bot',
                         botToken: !hasBotTokens ? botToken : undefined,
                         setBotRateLimit,
+                    },
+                async (client) => {
+                    if (!client) {
+                        throw new Error(`Failed to initialize ${targetMode} client`);
                     }
+
+                    if (targetMode === 'user' && !user.telegramSession) {
+                        const session = await loginInTelegram(client);
+                        if (!session) {
+                            return;
+                        }
+                    }
+                    const channelId = user.channelId!.startsWith('-100')
+                        ? user.channelId!
+                        : `-100${user.channelId}`;
+                    if (!client.connected) await client.connect()
+                    const entity = await client.getInputEntity(channelId);
+
+                    const testMessage = await client.sendMessage(entity, {
+                        message: `Verification: Switching to ${targetMode} mode...`
+                    });
+
+                    if (testMessage.id) {
+                        void client.deleteMessages(entity, [testMessage.id], { revoke: true }).catch(console.error);
+
+                        if (targetMode === 'bot' && !hasBotTokens && botToken) {
+                            await saveTelegramCredentials({
+                                channelId: channelId,
+                                accessHash: user.accessHash ?? "",
+                                channelTitle: '',
+                                botToken: botToken,
+                                authType: 'bot'
+                            });
+                        }
+
+                        if (targetMode === 'user' && !user.telegramSession) {
+                            const session = client.session.save() as unknown as string;
+                            await saveTelegramCredentials({
+                                session,
+                                channelId: channelId,
+                                accessHash: user.accessHash || '',
+                                channelTitle: '',
+                                authType: 'user'
+                            });
+                        }
+
+                        const result = await switchOperationMode(targetMode);
+                        if (result.success) {
+                            toast.success(`Switched to ${targetMode} mode`);
+                            setIsOpen(false);
+                            window.location.reload();
+                        }
+                    }
+                }
             );
-
-            if (!client) {
-                throw new Error(`Failed to initialize ${targetMode} client`);
-            }
-
-            if (targetMode === 'user' && !user.telegramSession) {
-                const session = await loginInTelegram(client);
-                if (!session) {
-                    setIsVerifying(false);
-                    return;
-                }
-            }
-            const channelId = user.channelId.startsWith('-100')
-                ? user.channelId
-                : `-100${user.channelId}`;
-            if (!client.connected) await client.connect()
-            const entity = await client.getInputEntity(channelId);
-
-            const testMessage = await client.sendMessage(entity, {
-                message: `Verification: Switching to ${targetMode} mode...`
-            });
-
-            if (testMessage.id) {
-                void client.deleteMessages(entity, [testMessage.id], { revoke: true }).catch(console.error);
-
-                if (targetMode === 'bot' && !hasBotTokens && botToken) {
-                    await saveTelegramCredentials({
-                        channelId: channelId,
-                        accessHash: user.accessHash ?? "",
-                        channelTitle: '',
-                        botToken: botToken,
-                        authType: 'bot'
-                    });
-                }
-
-                if (targetMode === 'user' && !user.telegramSession) {
-                    const session = client.session.save() as unknown as string;
-                    await saveTelegramCredentials({
-                        session,
-                        channelId: channelId,
-                        accessHash: user.accessHash || '',
-                        channelTitle: '',
-                        authType: 'user'
-                    });
-                }
-
-                const result = await switchOperationMode(targetMode);
-                if (result.success) {
-                    toast.success(`Switched to ${targetMode} mode`);
-                    setIsOpen(false);
-                    window.location.reload();
-                }
-            }
         } catch (error) {
             console.error('Mode switch verification failed:', error);
             const userFriendlyErrorMessage = handleError(error)

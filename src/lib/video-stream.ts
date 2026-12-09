@@ -140,88 +140,92 @@ const streamDirectAudio = async (
 	signal: AbortSignal,
 	onError: (error: unknown) => void
 ) => {
-	signal.throwIfAborted()
-	if (MediaSource.isTypeSupported(mimeType)) {
-		return new Promise<void>((resolve, reject) => {
-			signal.addEventListener('abort', () => {
-				console.log('aborting');
-				if (mediaSource.readyState === 'open') {
-					mediaSource.endOfStream();
-				}
-				reject(new DOMException('Aborted', 'AbortError'));
-			});
-			const onSourceOpen = async () => {
-				if (mediaSource.readyState !== 'open') return;
-				mediaSource.removeEventListener('sourceopen', onSourceOpen);
-
-				try {
-					const sourceBuffer = mediaSource.addSourceBuffer(mimeType);
-					const queue: Uint8Array[] = [];
-					let isAppending = false;
-
-					const processQueue = () => {
-						if (!isAppending && queue.length > 0 && !sourceBuffer.updating) {
-							isAppending = true;
-							try {
-								sourceBuffer.appendBuffer(queue.shift()! as BufferSource);
-							} catch (e) {
-								console.error('Error appending audio buffer:', e);
-							}
-						}
-					};
-
-					sourceBuffer.addEventListener('updateend', () => {
-						isAppending = false;
-						processQueue();
-					});
-
-					sourceBuffer.addEventListener('error', (e) => {
-						console.error('SourceBuffer error:', e);
-					});
-
-
-					for await (const chunk of client.iterDownload({
-						file: media as unknown as Api.TypeMessageMedia,
-						requestSize: 512 * 1024,
-					})) {
-						if (mediaSource.readyState !== 'open') break;
-
-						let buffer: Uint8Array;
-						if (chunk instanceof ArrayBuffer) {
-							buffer = new Uint8Array(chunk);
-						} else if (ArrayBuffer.isView(chunk)) {
-							buffer = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-						} else {
-							buffer = new Uint8Array(chunk as unknown as ArrayLike<number>);
-						}
-
-						queue.push(buffer);
-						processQueue();
-					}
-
-					const checkEnd = setInterval(() => {
-						if (queue.length === 0 && !sourceBuffer.updating) {
-							clearInterval(checkEnd);
-							if (mediaSource.readyState === 'open') {
-								mediaSource.endOfStream();
-							}
-							resolve();
-						}
-					}, 100);
-
-				} catch (err) {
-					onError(err);
-					console.error('error in audio streaming:', err);
-					if (mediaSource.readyState === 'open') {
-						mediaSource.endOfStream('decode');
-					}
-					reject(err);
-				}
-			};
-
-			mediaSource.addEventListener('sourceopen', onSourceOpen);
-		});
+	signal.throwIfAborted();
+	if (!MediaSource.isTypeSupported(mimeType)) {
+		const err = new Error(`Unsupported MSE audio format: ${mimeType}`);
+		if (mediaSource.readyState === 'open') {
+			mediaSource.endOfStream('decode');
+		}
+		onError(err);
+		throw err;
 	}
+	return new Promise<void>((resolve, reject) => {
+		signal.addEventListener('abort', () => {
+			console.log('aborting');
+			if (mediaSource.readyState === 'open') {
+				mediaSource.endOfStream();
+			}
+			reject(new DOMException('Aborted', 'AbortError'));
+		});
+		const onSourceOpen = async () => {
+			if (mediaSource.readyState !== 'open') return;
+			mediaSource.removeEventListener('sourceopen', onSourceOpen);
+
+			try {
+				const sourceBuffer = mediaSource.addSourceBuffer(mimeType);
+				const queue: Uint8Array[] = [];
+				let isAppending = false;
+
+				const processQueue = () => {
+					if (!isAppending && queue.length > 0 && !sourceBuffer.updating) {
+						isAppending = true;
+						try {
+							sourceBuffer.appendBuffer(queue.shift()! as BufferSource);
+						} catch (e) {
+							console.error('Error appending audio buffer:', e);
+						}
+					}
+				};
+
+				sourceBuffer.addEventListener('updateend', () => {
+					isAppending = false;
+					processQueue();
+				});
+
+				sourceBuffer.addEventListener('error', (e) => {
+					console.error('SourceBuffer error:', e);
+				});
+
+				for await (const chunk of client.iterDownload({
+					file: media as unknown as Api.TypeMessageMedia,
+					requestSize: 512 * 1024,
+				})) {
+					if (mediaSource.readyState !== 'open') break;
+
+					let buffer: Uint8Array;
+					if (chunk instanceof ArrayBuffer) {
+						buffer = new Uint8Array(chunk);
+					} else if (ArrayBuffer.isView(chunk)) {
+						buffer = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+					} else {
+						buffer = new Uint8Array(chunk as unknown as ArrayLike<number>);
+					}
+
+					queue.push(buffer);
+					processQueue();
+				}
+
+				const checkEnd = setInterval(() => {
+					if (queue.length === 0 && !sourceBuffer.updating) {
+						clearInterval(checkEnd);
+						if (mediaSource.readyState === 'open') {
+							mediaSource.endOfStream();
+						}
+						resolve();
+					}
+				}, 100);
+			} catch (err) {
+				onError(err);
+				console.error('error in audio streaming:', err);
+				if (mediaSource.readyState === 'open') {
+					mediaSource.endOfStream('decode');
+				}
+				reject(err);
+			}
+		};
+
+		mediaSource.addEventListener('sourceopen', onSourceOpen);
+	});
 };
 const streamMP4 = async (
 	client: TelegramClient,

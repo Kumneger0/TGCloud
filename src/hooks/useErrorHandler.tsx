@@ -23,6 +23,7 @@ export function useErrorHandler() {
 		err: unknown,
 		options?: {
 			onReconnect?: () => Promise<void> | void;
+			silentFallback?: boolean;
 		}
 	) {
 
@@ -113,7 +114,9 @@ export function useErrorHandler() {
 		}
 
 		console.error("error", err)
-		toast.error("Something went wrong. Please try again later.");
+		if (!options?.silentFallback) {
+			toast.error("Something went wrong. Please try again later.");
+		}
 	}
 
 	return { handleError };
