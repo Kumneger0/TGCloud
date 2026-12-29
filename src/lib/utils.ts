@@ -248,14 +248,28 @@ export async function loginInTelegram(clientInstance: TelegramClient | undefined
 		}
 	};
 
+	// GramJS drops the code length Telegram reports in auth.SentCode, so we
+	// intercept invoke() during login to capture it for the code input form.
+	let codeLength: number | undefined;
+	const originalInvoke = clientInstance?.invoke;
+
 	try {
-		if (!clientInstance) return;
+		if (!clientInstance || !originalInvoke) return;
+
+		clientInstance.invoke = (async (request: Api.AnyRequest, dcId?: number) => {
+			const result = await originalInvoke.call(clientInstance, request, dcId);
+			if (result instanceof Api.auth.SentCode) {
+				const type = result.type as { length?: unknown };
+				codeLength = typeof type.length === 'number' ? type.length : undefined;
+			}
+			return result;
+		}) as TelegramClient['invoke'];
 
 		let errCount = 0;
 		await clientInstance?.start({
 			phoneNumber: () => runAuthStep(getPhoneNumber),
 			password: () => runAuthStep(getPassword),
-			phoneCode: () => runAuthStep(getCode),
+			phoneCode: () => runAuthStep(() => getCode(codeLength)),
 			onError: async (err): Promise<boolean> => {
 				if (isCancelled || err instanceof AuthCancelledError) {
 					isCancelled = true;
@@ -283,6 +297,8 @@ export async function loginInTelegram(clientInstance: TelegramClient | undefined
 			toast.error(message);
 		}
 		return undefined;
+	} finally {
+		if (clientInstance && originalInvoke) clientInstance.invoke = originalInvoke;
 	}
 }
 

@@ -63,11 +63,12 @@ export async function getPhoneNumber(): Promise<string> {
     })
 }
 
-export async function getCode(): Promise<string> {
+export async function getCode(codeLength?: number): Promise<string> {
     return getAuthInput<string>({
         title: "Enter the verification code",
         render: (resolve, reject) => (
             <VerificationCodeForm 
+                codeLength={codeLength}
                 onConfirm={resolve} 
                 onCancel={() => reject(new AuthCancelledError("Verification code entry cancelled"))} 
             />

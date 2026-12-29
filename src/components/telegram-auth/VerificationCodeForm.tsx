@@ -6,18 +6,27 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 
 interface VerificationCodeFormProps {
+    /** Exact code length reported by Telegram. When unknown, 5–6 digits are accepted. */
+    codeLength?: number
     onConfirm: (code: string) => void
     onCancel: () => void
 }
 
-export function VerificationCodeForm({ onConfirm, onCancel }: VerificationCodeFormProps) {
+const FALLBACK_MIN_LENGTH = 5
+const FALLBACK_MAX_LENGTH = 6
+
+export function VerificationCodeForm({ codeLength, onConfirm, onCancel }: VerificationCodeFormProps) {
     const [code, setCode] = useState("")
     const [error, setError] = useState("")
 
+    const minLength = codeLength ?? FALLBACK_MIN_LENGTH
+    const maxLength = codeLength ?? FALLBACK_MAX_LENGTH
+    const lengthLabel = codeLength ? `${codeLength}-digit` : `${FALLBACK_MIN_LENGTH}–${FALLBACK_MAX_LENGTH} digit`
+
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault()
-        if (!/^\d{5}$/.test(code)) {
-            setError("Please enter a valid 5-digit verification code.")
+        if (!/^\d+$/.test(code) || code.length < minLength || code.length > maxLength) {
+            setError(`Please enter a valid ${lengthLabel} verification code.`)
             return
         }
         onConfirm(code)
@@ -31,10 +40,11 @@ export function VerificationCodeForm({ onConfirm, onCancel }: VerificationCodeFo
                     id="code-input"
                     type="text"
                     inputMode="numeric"
-                    placeholder="Enter the 5-digit code"
+                    placeholder={`Enter the ${lengthLabel} code`}
+                    maxLength={maxLength}
                     value={code}
                     onChange={(e) => {
-                        const val = e.target.value.replace(/\D/g, "").slice(0, 5)
+                        const val = e.target.value.replace(/\D/g, "").slice(0, maxLength)
                         setCode(val)
                         setError("")
                     }}
